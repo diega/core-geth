@@ -17,6 +17,7 @@
 package ethash
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -84,13 +85,41 @@ func (api *API) SubmitWork(nonce types.BlockNonce, hash, digest common.Hash) boo
 	return err == nil
 }
 
+// HashrateArg is the hash rate argument of SubmitHashrate.
+//
+// It decodes like hexutil.Uint64, except that it also accepts leading zero
+// digits, up to 64 hex digits in total. Mining software sends the rate
+// zero-padded to 16, 32 or 64 digits ("0x0000000000500000"), which
+// hexutil.Uint64 rejects (see core-geth #494). The value must fit in 64 bits.
+type HashrateArg uint64
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (h *HashrateArg) UnmarshalJSON(input []byte) error {
+	// Drop the leading zero digits of a quoted "0x0..." of at most 64 digits.
+	// Everything else, including every error, is left to hexutil.Uint64.
+	if n := len(input); n >= 6 && n <= 68 && input[0] == '"' && input[n-1] == '"' &&
+		input[1] == '0' && (input[2] == 'x' || input[2] == 'X') && input[3] == '0' {
+		digits := bytes.TrimLeft(input[3:n-1], "0")
+		if len(digits) == 0 {
+			digits = []byte{'0'}
+		}
+		input = append(append([]byte(`"0x`), digits...), '"')
+	}
+	return (*hexutil.Uint64)(h).UnmarshalJSON(input)
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (h HashrateArg) MarshalText() ([]byte, error) {
+	return hexutil.Uint64(h).MarshalText()
+}
+
 // SubmitHashrate can be used for remote miners to submit their hash rate.
 // This enables the node to report the combined hash rate of all miners
 // which submit work through this node.
 //
 // It accepts the miner hash rate and an identifier which must be unique
 // between nodes.
-func (api *API) SubmitHashrate(rate hexutil.Uint64, id common.Hash) bool {
+func (api *API) SubmitHashrate(rate HashrateArg, id common.Hash) bool {
 	if api.ethash.remote == nil {
 		return false
 	}
