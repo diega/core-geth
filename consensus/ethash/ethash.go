@@ -359,7 +359,9 @@ func (c *cache) generate(dir string, limit int, lock bool, test bool) {
 				// Else the file is unrecognized (unknown name format), leave it alone.
 				continue
 			}
-			if e <= c.epoch-uint64(limit) || e > c.epoch+1 {
+			// Compare signed: with unsigned arithmetic the lower bound wraps around when
+			// the epoch is below the limit, and every file matches.
+			if int64(e) <= int64(c.epoch)-int64(limit) || e > c.epoch+1 {
 				if err := os.Remove(file); err == nil {
 					logger.Debug("Deleted ethash cache file", "target.epoch", e, "file", file)
 				} else {
@@ -472,7 +474,8 @@ func (d *dataset) generate(dir string, limit int, lock bool, test bool) {
 				// Else the file is unrecognized (unknown name format), leave it alone.
 				continue
 			}
-			if e <= d.epoch-uint64(limit) || e > d.epoch+1 {
+			// Compare signed, as in cache.generate.
+			if int64(e) <= int64(d.epoch)-int64(limit) || e > d.epoch+1 {
 				if err := os.Remove(file); err == nil {
 					logger.Debug("Deleted ethash full file", "target.epoch", e, "file", file)
 				} else {

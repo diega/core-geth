@@ -442,3 +442,80 @@ func TestClosedRemoteSealer(t *testing.T) {
 		t.Error("expect to return false when submit hashrate to a stopped ethash")
 	}
 }
+
+// TestGeneratePrunesOnlyStaleEpochs checks which on-disk files generating a cache
+// or dataset deletes: epochs older than the limit most recent ones and future
+// epochs beyond the next. Below the limit nothing old is deleted; the lower bound
+// must not wrap around and match every file, the one just generated included.
+func TestGeneratePrunesOnlyStaleEpochs(t *testing.T) {
+	const d, x = uint64(epochLengthDefault), uint64(epochLengthECIP1099)
+	type file struct {
+		epoch  uint64
+		suffix string // e.g. the random suffix of an in-flight temporary file
+	}
+	for _, tt := range []struct {
+		kind   string
+		el     uint64
+		epoch  uint64
+		limit  int
+		stale  []file // deleted by the generation
+		remain []file // kept
+	}{
+		// Epoch below the limit.
+		{kind: "cache", el: d, epoch: 1, limit: 3,
+			stale:  []file{{6, ""}, {20, ""}},
+			remain: []file{{0, ""}, {1, ""}, {2, ""}}},
+		{kind: "full", el: x, epoch: 1, limit: 2,
+			stale:  []file{{6, ""}},
+			remain: []file{{0, ""}, {1, ""}, {2, ""}}},
+		// Epoch at the limit.
+		{kind: "cache", el: x, epoch: 3, limit: 3,
+			stale:  []file{{0, ""}},
+			remain: []file{{1, ""}, {2, ""}, {3, ""}, {4, ""}}},
+		{kind: "full", el: x, epoch: 2, limit: 2,
+			stale:  []file{{0, ""}},
+			remain: []file{{1, ""}, {2, ""}, {3, ""}}},
+		// Epoch above the limit.
+		{kind: "cache", el: x, epoch: 8, limit: 3,
+			stale:  []file{{0, ""}, {5, ""}, {10, ""}, {20, ".12345"}},
+			remain: []file{{6, ""}, {7, ""}, {8, ""}, {9, ""}, {9, ".12345"}}},
+		{kind: "full", el: d, epoch: 8, limit: 2,
+			stale:  []file{{0, ""}, {6, ""}, {10, ""}, {20, ".12345"}},
+			remain: []file{{7, ""}, {8, ""}, {9, ""}, {9, ".12345"}}},
+		// makecache/makedag generate with an unbounded limit.
+		{kind: "cache", el: x, epoch: 8, limit: math.MaxInt32,
+			stale:  []file{{20, ""}},
+			remain: []file{{0, ""}, {5, ""}, {8, ""}, {9, ""}}},
+		{kind: "full", el: x, epoch: 8, limit: math.MaxInt32,
+			stale:  []file{{20, ""}},
+			remain: []file{{0, ""}, {5, ""}, {8, ""}, {9, ""}}},
+		// A negative limit deletes everything up to the next epoch, as before.
+		{kind: "full", el: x, epoch: 8, limit: -1,
+			stale: []file{{0, ""}, {7, ""}, {8, ""}, {9, ""}, {20, ""}}},
+	} {
+		dir := t.TempDir()
+		name := func(f file) string {
+			return filepath.Join(dir, fmt.Sprintf("%s-R%d-%d-%x%s", tt.kind, algorithmRevision, f.epoch, seedHash(f.epoch, tt.el)[:8], f.suffix))
+		}
+		for _, f := range append(append([]file{}, tt.stale...), tt.remain...) {
+			if err := os.WriteFile(name(f), []byte{}, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tt.kind == "cache" {
+			newCache(tt.epoch, tt.el).generate(dir, tt.limit, false, true)
+		} else {
+			newDataset(tt.epoch, tt.el).generate(dir, tt.limit, false, true)
+		}
+		for _, f := range tt.stale {
+			if _, err := os.Stat(name(f)); !os.IsNotExist(err) {
+				t.Errorf("%s el %d epoch %d limit %d: stale file %+v not deleted", tt.kind, tt.el, tt.epoch, tt.limit, f)
+			}
+		}
+		for _, f := range tt.remain {
+			if _, err := os.Stat(name(f)); err != nil {
+				t.Errorf("%s el %d epoch %d limit %d: file %+v deleted", tt.kind, tt.el, tt.epoch, tt.limit, f)
+			}
+		}
+	}
+}
