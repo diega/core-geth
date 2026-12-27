@@ -1488,3 +1488,99 @@ func TestInvalidBodyPeerDrop(t *testing.T) {
 		t.Fatal("peer was not dropped")
 	}
 }
+
+// lateBodyPeer delivers its last body after the end of its headers.
+type lateBodyPeer struct {
+	*downloadTesterPeer
+	head       *types.Block
+	headersEnd chan struct{}
+}
+
+func (p *lateBodyPeer) RequestHeadersByNumber(origin uint64, amount int, skip int, reverse bool, sink chan *eth.Response) (*eth.Request, error) {
+	if skip != 0 || origin != p.head.NumberU64()+1 {
+		return p.downloadTesterPeer.RequestHeadersByNumber(origin, amount, skip, reverse, sink)
+	}
+	go func() {
+		for i := 0; i < 1000 && p.dl.chain.CurrentBlock().Hash() != p.head.ParentHash(); i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
+		p.downloadTesterPeer.RequestHeadersByNumber(origin, amount, skip, reverse, sink)
+		time.Sleep(200 * time.Millisecond)
+		close(p.headersEnd)
+	}()
+	return &eth.Request{Peer: p.id}, nil
+}
+
+func (p *lateBodyPeer) RequestBodies(hashes []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+	last := len(hashes) - 1
+	if hashes[last] != p.head.Hash() {
+		return p.downloadTesterPeer.RequestBodies(hashes, sink)
+	}
+	if last > 0 {
+		return p.downloadTesterPeer.RequestBodies(hashes[:last], sink)
+	}
+	go func() {
+		<-p.headersEnd
+		p.downloadTesterPeer.RequestBodies(hashes, sink)
+	}()
+	return &eth.Request{Peer: p.id}, nil
+}
+
+// Tests that headers ending during the import past the pivot are not a stall.
+func TestSnapSyncHeadersEndDuringImport(t *testing.T) {
+	tester := newTester(t)
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(800 / 3)
+	head := chain.blocks[len(chain.blocks)-1]
+	if len(head.Transactions())+len(head.Uncles()) == 0 {
+		t.Fatal("head block has no body for the peer to hold back")
+	}
+	peer := &lateBodyPeer{
+		downloadTesterPeer: tester.newPeer("peer", eth.ETH68, chain.blocks[1:]),
+		head:               head,
+		headersEnd:         make(chan struct{}),
+	}
+	if err := tester.downloader.UnregisterPeer("peer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.downloader.RegisterPeer("peer", eth.ETH68, peer); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.sync("peer", nil, SnapSync); err != nil {
+		t.Fatalf("failed to synchronise blocks: %v", err)
+	}
+	assertOwnChain(t, tester, len(chain.blocks))
+}
+
+// shortPeer announces more total difficulty than the chain it delivers has.
+type shortPeer struct {
+	*downloadTesterPeer
+}
+
+func (p *shortPeer) Head() (common.Hash, *big.Int, *big.Int) {
+	hash, td, difficulty := p.downloadTesterPeer.Head()
+	return hash, new(big.Int).Add(td, common.Big1), difficulty
+}
+
+// Tests that delivering every header is not enough if they fall short of the
+// announced total difficulty.
+func TestSnapSyncHeadersShortOfPromise(t *testing.T) {
+	tester := newTester(t)
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(800 / 3)
+	peer := &shortPeer{tester.newPeer("peer", eth.ETH68, chain.blocks[1:])}
+	if err := tester.downloader.UnregisterPeer("peer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.downloader.RegisterPeer("peer", eth.ETH68, peer); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.sync("peer", nil, SnapSync); !errors.Is(err, errStallingPeer) {
+		t.Fatalf("synchronisation error mismatch: have %v, want %v", err, errStallingPeer)
+	}
+	if head := tester.chain.CurrentBlock().Number.Uint64(); head != 0 {
+		t.Fatalf("pivot not rolled back: head block %d", head)
+	}
+}

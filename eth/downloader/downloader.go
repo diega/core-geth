@@ -1393,6 +1393,8 @@ func (d *Downloader) processHeaders(origin uint64, td, ttd *big.Int, beaconMode 
 	// Wait for batches of headers to process
 	gotHeaders := false
 
+	var delivered *types.Header
+
 	for {
 		select {
 		case <-d.cancelCh:
@@ -1443,7 +1445,10 @@ func (d *Downloader) processHeaders(origin uint64, td, ttd *big.Int, beaconMode 
 					// queued for processing when the header download completes. However, as long as the
 					// peer gave us something useful, we're already happy/progressed (above check).
 					if mode == SnapSync || mode == LightSync {
-						head := d.lightchain.CurrentHeader()
+						head := delivered
+						if head == nil {
+							head = d.lightchain.CurrentHeader()
+						}
 						if d.td.Cmp(d.lightchain.GetTd(head.Hash(), head.Number.Uint64())) > 0 {
 							return errStallingPeer
 						}
@@ -1530,9 +1535,11 @@ func (d *Downloader) processHeaders(origin uint64, td, ttd *big.Int, beaconMode 
 							log.Warn("Invalid header encountered", "number", chunkHeaders[n].Number, "hash", chunkHashes[n], "parent", chunkHeaders[n].ParentHash, "err", err)
 							return fmt.Errorf("%w: %v", errInvalidChain, err)
 						}
+						delivered = chunkHeaders[len(chunkHeaders)-1]
+
 						// All verifications passed, track all headers within the allowed limits
 						if mode == SnapSync {
-							head := chunkHeaders[len(chunkHeaders)-1].Number.Uint64()
+							head := delivered.Number.Uint64()
 							if head-rollback > uint64(fsHeaderSafetyNet) {
 								rollback = head - uint64(fsHeaderSafetyNet)
 							} else {
